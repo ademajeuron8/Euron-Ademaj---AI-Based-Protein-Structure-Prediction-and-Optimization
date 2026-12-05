@@ -106,6 +106,7 @@ public class ProteinTests {
         testWeightedBeamSearch();
         testStructureExport();
         testExportedExperimentReport();
+        testExportReportFailures();
         testExperimentPlan();
         testExperimentResults();
         testProposalMetrics();
@@ -1873,6 +1874,116 @@ public class ProteinTests {
                 throw new AssertionError("Nuk u pastrua dosja e perkohshme e raportit.", e);
             }
         }
+    }
+
+    private static void testExportReportFailures() {
+        Path temporary;
+        try {
+            temporary = Files.createTempDirectory("protein-export-failure-tests-");
+        } catch (IOException e) {
+            throw new AssertionError("Nuk u krijua dosja e perkohshme e testit te eksportit.", e);
+        }
+        try {
+            Path exports = temporary.resolve("exports");
+            Path experiments = temporary.resolve("experiments");
+            Protein square = createSquare("HHHH");
+            Path newestReport = writeTestExperimentReport(experiments.resolve("run-new"), square, 2000);
+            Path newestCsv = newestReport.resolveSibling("results.csv");
+            String validCsv = Files.readString(newestCsv);
+            Files.writeString(newestCsv, "garbage");
+            Path withoutReport = StructureExporter.export(exports, square, square, 1, StopReason.COMPLETED);
+            check(hasWorkingExportWithoutReport(withoutReport),
+                    "Export recovery: CSV me garbage anashkalohet dhe ruhet pamja 3D");
+
+            Path older = writeTestExperimentReport(experiments.resolve("run-old"),
+                    ExperimentRunner.initialProtein("HHHH"), 1000);
+            Path olderCsv = older.resolveSibling("results.csv");
+            for (String unusableCsv : List.of("garbage", String.join(",", ExperimentRow.COLUMNS) + "\n",
+                    validCsv.replace("COMPLETE,ITERATION_LIMIT", "COMPLETE,UNKNOWN"))) {
+                Files.writeString(newestCsv, unusableCsv);
+                Path fallback = StructureExporter.export(exports, square, square, 1, StopReason.COMPLETED);
+                check(Files.mismatch(fallback.resolveSibling("report.html"), older) == -1
+                                && Files.mismatch(fallback.resolveSibling("results.csv"), olderCsv) == -1,
+                        "Export recovery: CSV e re e demtuar ose pa prova zevendesohet me ciftin e vlefshem me te vjeter");
+            }
+
+            Files.writeString(newestCsv, validCsv);
+            StructureExporter.ReportCopier failNewCsv = (source, target) -> {
+                if (source.equals(newestCsv)) {
+                    Files.writeString(target, "pjese e kopjuar");
+                    throw new IOException("Kopjimi i CSV-se u nderpre.");
+                }
+                Files.copy(source, target);
+            };
+            Path copyFallback = StructureExporter.export(exports, square, square, 1, StopReason.COMPLETED, failNewCsv);
+            check(Files.mismatch(copyFallback.resolveSibling("report.html"), older) == -1
+                            && Files.mismatch(copyFallback.resolveSibling("results.csv"), olderCsv) == -1,
+                    "Export recovery: deshtimi gjate kopjimit heq ciftin e pjesshem dhe provon raportin e vjeter");
+
+            Files.delete(olderCsv);
+            Path copyFailure = StructureExporter.export(exports, square, square, 1, StopReason.COMPLETED, failNewCsv);
+            check(hasWorkingExportWithoutReport(copyFailure),
+                    "Export recovery: pas deshtimit structure.html lexohet me te dhenat 3D, pa lidhje te prishur te raportit");
+
+            Path missingBeam = experiments.resolve("run-beam-time-limit");
+            Files.createDirectories(missingBeam);
+            ExperimentRunner.Trial beamTrial = new ExperimentRunner.Trial(
+                    "time_limited", "short", "HHHH", "Beam", 0, null, 10, true, 1);
+            ExperimentRow result = ExperimentRow.fromBeam(beamTrial, 1, 1_000_000,
+                    new BeamSearchResult(null, 1, 1, 1, 0, 1, StopReason.TIME_LIMIT));
+            Path beamCsv = missingBeam.resolve("results.csv");
+            ExperimentRow.writeCsv(beamCsv, List.of(result));
+            Path beamReport = missingBeam.resolve("report.html");
+            ExperimentReport.write(beamCsv, beamReport);
+            Files.setLastModifiedTime(beamReport, FileTime.fromMillis(3000));
+            Path timed = StructureExporter.export(exports, square, square, 1, StopReason.COMPLETED);
+            check(Files.mismatch(timed.resolveSibling("results.csv"), beamCsv) == -1
+                            && ExperimentRow.readCsv(timed.resolveSibling("results.csv")).getFirst().get("energy").isEmpty()
+                            && Files.readString(timed).contains("src=\"report.html\""),
+                    "Export recovery: energjia bosh e Beam pa strukture te plote pranohet ne raport");
+
+            // Pengesa krijohet pas kopjimit, qe shkrimi i structure.html te deshtoje brenda dosjes se punes.
+            StructureExporter.ReportCopier blockStructure = (source, target) -> {
+                Files.copy(source, target);
+                if (source.equals(beamCsv)) {
+                    Files.createFile(target.resolveSibling("structure.html"));
+                }
+            };
+            List<Path> published;
+            try (Stream<Path> dirs = Files.list(exports)) {
+                published = dirs.sorted().toList();
+            }
+            boolean failed = false;
+            try {
+                StructureExporter.export(exports, square, square, 1, StopReason.COMPLETED, blockStructure);
+            } catch (IOException expected) {
+                failed = true;
+            }
+            try (Stream<Path> dirs = Files.list(exports)) {
+                check(failed && dirs.sorted().toList().equals(published)
+                                && published.stream().allMatch(dir -> Files.isRegularFile(dir.resolve("structure.html"))),
+                        "Export recovery: deshtimi i struktures pastron dosjen e perkohshme dhe ruan eksportet e meparshme");
+            }
+        } catch (IOException e) {
+            throw new AssertionError("Deshtim gjate testit te rikuperimit te eksportit.", e);
+        } finally {
+            try (Stream<Path> files = Files.walk(temporary)) {
+                for (Path file : files.sorted(Comparator.reverseOrder()).toList()) {
+                    Files.delete(file);
+                }
+            } catch (IOException e) {
+                throw new AssertionError("Nuk u pastrua dosja e testit te rikuperimit.", e);
+            }
+        }
+    }
+
+    private static boolean hasWorkingExportWithoutReport(Path html) throws IOException {
+        String page = Files.readString(html);
+        return page.contains("Ekzekuto ExperimentRunner dhe eksporto sërish pamjen 3D")
+                && page.contains("<canvas id=\"structure\"") && exportedData(html).contains("\"sequence\":\"HHHH\"")
+                && !page.contains("<iframe") && !page.contains("report.html")
+                && Files.isRegularFile(html.resolveSibling("sa.csv")) && Files.isRegularFile(html.resolveSibling("beam.csv"))
+                && !Files.exists(html.resolveSibling("report.html")) && !Files.exists(html.resolveSibling("results.csv"));
     }
 
     private static Path writeTestExperimentReport(Path directory, Protein result, long finishedMillis) throws IOException {
